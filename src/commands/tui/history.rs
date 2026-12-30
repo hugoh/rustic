@@ -41,6 +41,8 @@ use crate::{
 
 const MAX_TEXT_SIZE: u64 = 1_000_000;
 
+const DELETED_COLOR: Color = tailwind::RED.c400;
+
 const MAX_READERS: usize = 16;
 const SLOW_READ: Duration = Duration::from_millis(150);
 
@@ -49,6 +51,7 @@ const INFO_TEXT: &str = "(Esc) quit | (Enter) open | (Backspace) back | (Tab) sw
 const HELP_TEXT: &str = r"
 The left pane merges the content of a folder over all snapshots.
 The right pane lists the distinct versions of the selected entry, newest first.
+Deleted entries are those which are missing in the newest snapshot.
 
       Enter : enter folder / go to the versions of a file
   Backspace : back to the files / to the parent folder
@@ -217,7 +220,7 @@ impl<'a> History<'a> {
             path: PathBuf::from("/"),
             parents: Vec::new(),
             entries: Vec::new(),
-            entry_table: table(&["Name", "Versions", "Newest", ""]),
+            entry_table: table(&["Name", "Versions", "Newest", "Status"]),
             version_table: table(&["Modified", "Size", "Snapshots", "Newest snapshot"]),
             in_versions: false,
         };
@@ -269,6 +272,11 @@ impl<'a> History<'a> {
             .iter()
             .map(|entry| {
                 let name = entry.name.to_string_lossy();
+                let (status, style) = if entry.is_deleted() {
+                    ("deleted", Style::new().fg(DELETED_COLOR))
+                } else {
+                    ("", Style::new())
+                };
                 [
                     if entry.is_dir {
                         format!("{name}/")
@@ -277,10 +285,10 @@ impl<'a> History<'a> {
                     },
                     entry.versions.len().to_string(),
                     local_time(entry.versions[0].node.meta.mtime, "%Y-%m-%d %H:%M"),
-                    if entry.is_deleted() { "deleted" } else { "" }.to_string(),
+                    status.to_string(),
                 ]
                 .into_iter()
-                .map(Text::from)
+                .map(|text| Text::styled(text, style))
                 .collect()
             })
             .collect();
@@ -564,7 +572,16 @@ impl Draw for History<'_> {
             format!("versions of {}", entry.name.to_string_lossy())
         });
         self.entry_table.block = block(self.path.display().to_string(), !self.in_versions)
-            .title_bottom(format!("{} snapshots", self.snapshots.len()));
+            .title_bottom(self.snapshots.first().map_or_else(
+                || "no snapshots".to_string(),
+                |newest| {
+                    format!(
+                        "{} snapshots, newest {}",
+                        self.snapshots.len(),
+                        newest.time.strftime("%Y-%m-%d %H:%M")
+                    )
+                },
+            ));
         self.version_table.block = block(versions_title, self.in_versions);
         self.entry_table.draw(panes[0], f);
         self.version_table.draw(panes[1], f);
@@ -592,6 +609,7 @@ impl Draw for History<'_> {
 mod tests {
     use super::*;
     use crate::commands::tui::ls::tests::get_test_repo;
+    use ratatui::backend::TestBackend;
     use rustic_core::{
         DataId,
         repofile::{Metadata, NodeType},
@@ -707,6 +725,32 @@ mod tests {
 
         assert!(!app.input(press(KeyCode::Esc)).unwrap());
         assert!(matches!(app.current_screen, CurrentScreen::Browse));
+    }
+
+    #[test]
+    fn highlights_deleted_entries_and_shows_the_newest_snapshot() {
+        let (_dir, repo) = get_test_repo();
+        let snapshots = repo.get_all_snapshots().unwrap();
+        let mut app = History::new(&repo, snapshots, None).unwrap();
+        let entries = merge(vec![
+            Some(vec![file("kept", 1)]),
+            Some(vec![file("gone", 2), file("kept", 1)]),
+        ]);
+        app.show(app.trees.clone(), entries, 1);
+
+        let mut terminal = Terminal::new(TestBackend::new(150, 10)).unwrap();
+        _ = terminal.draw(|f| app.draw(f.area(), f)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let lines: Vec<String> = (0..10)
+            .map(|y| (0..150).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect();
+
+        assert!(lines[1].contains("Status"));
+        assert!(lines[2].contains("gone") && lines[2].contains("deleted"));
+        assert_eq!(buffer[(1, 2)].fg, DELETED_COLOR);
+        assert_ne!(buffer[(1, 3)].fg, DELETED_COLOR);
+        let newest = app.snapshots[0].time.strftime("%Y-%m-%d %H:%M").to_string();
+        assert!(lines[8].contains(&format!("snapshots, newest {newest}")));
     }
 
     #[test]
