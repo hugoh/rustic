@@ -221,7 +221,9 @@ impl<'a> History<'a> {
             version_table: table(&["Modified", "Size", "Snapshots", "Newest snapshot"]),
             in_versions: false,
         };
-        app.load(0)?;
+        let trees = app.trees.clone();
+        let entries = app.read_entries(&trees)?;
+        app.show(trees, entries, 0);
         if let Some(path) = path {
             app.goto(path)?;
         } else {
@@ -234,10 +236,10 @@ impl<'a> History<'a> {
         Ok(app)
     }
 
-    fn load(&mut self, selected: usize) -> Result<()> {
-        let ids: Vec<_> = self.trees.iter().flatten().copied().unique().collect();
+    fn read_entries(&self, trees: &SnapshotTrees) -> Result<Vec<Entry>> {
+        let ids: Vec<_> = trees.iter().flatten().copied().unique().collect();
         let mut progress = None;
-        let trees = read_parallel(
+        let by_id = read_parallel(
             &ids,
             |id| Ok(self.repo.get_tree(id)?),
             |done| {
@@ -250,12 +252,16 @@ impl<'a> History<'a> {
                 *shown = done;
             },
         )?;
-        let by_snapshot: Vec<_> = self
-            .trees
+        let by_snapshot: Vec<_> = trees
             .iter()
-            .map(|id| id.and_then(|id| trees.get(&id)))
+            .map(|id| id.and_then(|id| by_id.get(&id)))
             .collect();
-        self.entries = merge_trees(&by_snapshot);
+        Ok(merge_trees(&by_snapshot))
+    }
+
+    fn show(&mut self, trees: SnapshotTrees, entries: Vec<Entry>, selected: usize) {
+        self.trees = trees;
+        self.entries = entries;
         self.in_versions = false;
 
         let rows = self
@@ -285,7 +291,6 @@ impl<'a> History<'a> {
             self.entry_table.widget.set_to(selected);
         }
         self.update_versions();
-        Ok(())
     }
 
     fn update_versions(&mut self) {
@@ -349,20 +354,23 @@ impl<'a> History<'a> {
             }
         }
         let name = entry.name.clone();
+        let entries = self.read_entries(&trees)?;
         self.path.push(name);
         let selected = self.entry_table.widget.selected().unwrap_or_default();
         self.parents
-            .push((std::mem::replace(&mut self.trees, trees), selected));
-        self.load(0)
+            .push((std::mem::take(&mut self.trees), selected));
+        self.show(trees, entries, 0);
+        Ok(())
     }
 
     fn goback(&mut self) -> Result<()> {
         if self.in_versions {
             self.in_versions = false;
-        } else if let Some((trees, selected)) = self.parents.pop() {
+        } else if let Some((trees, selected)) = self.parents.last().cloned() {
+            let entries = self.read_entries(&trees)?;
+            _ = self.parents.pop();
             _ = self.path.pop();
-            self.trees = trees;
-            self.load(selected)?;
+            self.show(trees, entries, selected);
         }
         Ok(())
     }
@@ -447,24 +455,7 @@ impl<'a> History<'a> {
         ))))
     }
 
-    fn source(&self, entry: &Entry, idx: usize) -> String {
-        let snapshot = &self.snapshots[entry.versions[idx].snapshots[0]];
-        format!("{}:{}", snapshot.id, self.path.join(&entry.name).display())
-    }
-}
-
-fn message(title: &'static str, text: &'static str) -> CurrentScreen<'static> {
-    CurrentScreen::Message(popup_text(title, text.into()))
-}
-
-fn show_text(title: String, text: &str) -> CurrentScreen<'static> {
-    let lines = (text.lines().count() + 1).min(40).try_into().unwrap();
-    CurrentScreen::ShowText(Box::new(popup_scrollable_text(title, text, lines)))
-}
-
-impl ProcessEvent for History<'_> {
-    type Result = Result<bool>;
-    fn input(&mut self, event: Event) -> Result<bool> {
+    fn handle(&mut self, event: Event) -> Result<bool> {
         use KeyCode::{Backspace, Char, Enter, Esc, Left, Right, Tab};
         let done = match &mut self.current_screen {
             CurrentScreen::Browse => {
@@ -526,6 +517,30 @@ impl ProcessEvent for History<'_> {
         }
         Ok(false)
     }
+
+    fn source(&self, entry: &Entry, idx: usize) -> String {
+        let snapshot = &self.snapshots[entry.versions[idx].snapshots[0]];
+        format!("{}:{}", snapshot.id, self.path.join(&entry.name).display())
+    }
+}
+
+fn message(title: &'static str, text: &'static str) -> CurrentScreen<'static> {
+    CurrentScreen::Message(popup_text(title, text.into()))
+}
+
+fn show_text(title: String, text: &str) -> CurrentScreen<'static> {
+    let lines = (text.lines().count() + 1).min(40).try_into().unwrap();
+    CurrentScreen::ShowText(Box::new(popup_scrollable_text(title, text, lines)))
+}
+
+impl ProcessEvent for History<'_> {
+    type Result = Result<bool>;
+    fn input(&mut self, event: Event) -> Result<bool> {
+        self.handle(event).or_else(|err| {
+            self.current_screen = show_text("error".to_string(), &err.to_string());
+            Ok(false)
+        })
+    }
 }
 
 impl Draw for History<'_> {
@@ -576,6 +591,7 @@ impl Draw for History<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::tui::ls::tests::get_test_repo;
     use rustic_core::{
         DataId,
         repofile::{Metadata, NodeType},
@@ -671,6 +687,26 @@ mod tests {
         };
         let err = read_parallel(&[1, 2, 3], read, |_| {}).unwrap_err();
         assert_eq!(err.to_string(), "broken");
+    }
+
+    #[test]
+    fn shows_an_error_and_stays_in_the_folder() {
+        let (_dir, repo) = get_test_repo();
+        let snapshots = repo.get_all_snapshots().unwrap();
+        let mut app = History::new(&repo, snapshots, None).unwrap();
+        let (path, trees, parents) = (app.path.clone(), app.trees.clone(), app.parents.len());
+        app.entries = merge(vec![Some(vec![dir("missing", 9)])]);
+
+        let press = |code: KeyCode| Event::Key(code.into());
+        assert!(!app.input(press(KeyCode::Enter)).unwrap());
+        assert!(matches!(app.current_screen, CurrentScreen::ShowText(_)));
+        assert_eq!(
+            (&app.path, &app.trees, app.parents.len()),
+            (&path, &trees, parents)
+        );
+
+        assert!(!app.input(press(KeyCode::Esc)).unwrap());
+        assert!(matches!(app.current_screen, CurrentScreen::Browse));
     }
 
     #[test]

@@ -446,7 +446,7 @@ impl<'a> Draw for Ls<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use flate2::read::GzDecoder;
     use rustic_backend::BackendOptions;
@@ -459,7 +459,7 @@ mod tests {
     use tar::Archive;
     use tempfile::tempdir;
 
-    fn get_test_repo() -> (tempfile::TempDir, IndexedRepo) {
+    pub(in crate::commands::tui) fn get_test_repo() -> (tempfile::TempDir, IndexedRepo) {
         let dir = tempdir().unwrap();
         let path = Path::new("tests/repository-fixtures/rustic-repo.tar.gz")
             .canonicalize()
